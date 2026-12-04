@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis Product Search Demo</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --hit:#22c55e; --miss:#f59e0b; --accent:#6366f1; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); padding:24px; }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  .sub { color: var(--muted); margin-bottom: 20px; font-size: 14px; }
+  .card { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  form { display:flex; gap:8px; }
+  input { flex:1; padding:12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:var(--text); font-size:16px; }
+  button { padding:12px 18px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:15px; cursor:pointer; }
+  button.secondary { background:#334155; }
+  .chips { margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; }
+  .chips button { padding:6px 10px; font-size:13px; background:#334155; }
+  .badge { display:inline-block; padding:4px 12px; border-radius:999px; font-weight:700; font-size:14px; color:#0f172a; }
+  .badge.hit { background:var(--hit); } .badge.miss { background:var(--miss); }
+  .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap:10px; margin-top:12px; }
+  .stat { background:#0f172a; border-radius:8px; padding:10px; }
+  .stat .label { color:var(--muted); font-size:12px; } .stat .val { font-size:20px; font-weight:600; margin-top:2px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid #334155; }
+  th { color:var(--muted); font-weight:500; }
+  details { margin-top:12px; } summary { cursor:pointer; color:var(--muted); font-size:13px; }
+  pre { background:#0f172a; padding:12px; border-radius:8px; overflow:auto; font-size:12px; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .hist li { display:flex; gap:10px; padding:4px 0; font-size:13px; list-style:none; }
+  .hist ul { margin:0; padding:0; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Redis Product Search Demo</h1>
+  <div class="sub">Search products. The first search hits the SQL database (miss), repeats come from Redis (hit) until the TTL expires.</div>
+
+  <div class="card">
+    <form id="form">
+      <input id="q" placeholder="Search products, e.g. Wireless Headphones" autofocus autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <div class="chips">
+      <span class="muted" style="font-size:13px;align-self:center">Try:</span>
+      <button type="button" data-q="Wireless Headphones X1">Wireless Headphones X1</button>
+      <button type="button" data-q="Gaming Keyboard">Gaming Keyboard</button>
+      <button type="button" data-q="Smartwatch">Smartwatch</button>
+      <button type="button" data-q="Earbuds">Earbuds</button>
+    </div>
+  </div>
+
+  <div class="card" id="resultCard" hidden>
+    <div class="row">
+      <div><span id="badge" class="badge"></span> <span id="sourceText" class="muted" style="margin-left:8px"></span></div>
+      <button class="secondary" id="clearBtn" type="button">Clear Redis cache</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="label">Total time</div><div class="val" id="tTotal"></div></div>
+      <div class="stat"><div class="label">Redis lookup</div><div class="val" id="tRedis"></div></div>
+      <div class="stat"><div class="label">Database query</div><div class="val" id="tDb"></div></div>
+      <div class="stat"><div class="label">TTL remaining</div><div class="val" id="tTtl"></div></div>
+    </div>
+    <h3 id="countText" style="margin:16px 0 8px;font-size:15px"></h3>
+    <table>
+      <thead><tr><th>ID</th><th>Name</th><th>Category</th><th>Price</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <details><summary>Raw API response</summary><pre id="raw"></pre></details>
+  </div>
+
+  <div class="card hist" id="histCard" hidden>
+    <strong style="font-size:14px">Search history</strong>
+    <ul id="hist"></ul>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let ttlTimer = null;
+
+async function search(q) {
+  const res = await fetch("/api/search?q=" + encodeURIComponent(q));
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || "Request failed");
+  render(data);
+}
+
+function render(d) {
+  $("resultCard").hidden = false;
+  const hit = d.cache.hit;
+  $("badge").textContent = hit ? "CACHE HIT" : "CACHE MISS";
+  $("badge").className = "badge " + (hit ? "hit" : "miss");
+  $("sourceText").textContent = hit ? "Served from Redis (database not touched)" : "Served from the database, then saved to Redis";
+  $("tTotal").textContent = d.timings.totalMs + " ms";
+  $("tRedis").textContent = d.timings.redisLookupMs + " ms";
+  $("tDb").textContent = hit ? "skipped" : d.timings.databaseMs + " ms";
+  $("countText").textContent = d.count + " result(s) for \"" + d.query + "\"";
+  $("rows").innerHTML = d.results.map(p =>
+    `<tr><td>${p.id}</td><td>${p.name}</td><td>${p.category}</td><td>$${p.price.toFixed(2)}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="muted">No products found</td></tr>`;
+  $("raw").textContent = JSON.stringify(d, null, 2);
+
+  // live TTL countdown
+  clearInterval(ttlTimer);
+  let left = d.cache.ttlRemaining;
+  const showTtl = () => { $("tTtl").textContent = left > 0 ? left + " s" : "expired"; };
+  showTtl();
+  ttlTimer = setInterval(() => { left = Math.max(0, left - 1); showTtl(); if (left === 0) clearInterval(ttlTimer); }, 1000);
+
+  // history
+  $("histCard").hidden = false;
+  const li = document.createElement("li");
+  li.innerHTML = `<span class="badge ${hit ? "hit" : "miss"}" style="font-size:11px;padding:2px 8px">${hit ? "HIT" : "MISS"}</span>
+    <span>${d.timings.totalMs} ms</span><span class="muted">"${d.query}"</span>`;
+  $("hist").prepend(li);
+}
+
+$("form").addEventListener("submit", (e) => { e.preventDefault(); const q = $("q").value.trim(); if (q) search(q); });
+document.querySelectorAll(".chips button").forEach(b => b.addEventListener("click", () => { $("q").value = b.dataset.q; search(b.dataset.q); }));
+$("clearBtn").addEventListener("click", async () => { await fetch("/api/cache", { method: "DELETE" }); alert("Redis cache cleared. Next search will be a MISS."); });
+</script>
+</body>
+</html>
